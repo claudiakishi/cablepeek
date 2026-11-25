@@ -118,6 +118,16 @@ enum Hardware {
         guard let d = IORegistryEntrySearchCFProperty(e, kIOServicePlane, "port-location" as CFString, kCFAllocatorDefault, o) as? Data else { return "" }
         return String(decoding: d.prefix { $0 != 0 }, as: UTF8.self).lowercased()
     }
+    static func linkSpeed(_ device: io_registry_entry_t) -> Double? {
+        if let bps = prop(device, "UsbLinkSpeed") as? NSNumber, bps.doubleValue > 0 {
+            return bps.doubleValue
+        }
+        // Older systems publish the kUSBDeviceSpeed enum instead of a bit rate.
+        let rates: [Double] = [1.5e6, 12e6, 480e6, 5e9, 10e9, 20e9]
+        guard let code = prop(device, "Device Speed") as? NSNumber,
+              rates.indices.contains(code.intValue) else { return nil }
+        return rates[code.intValue]
+    }
     static func scan() -> [PortState] {
         var ports: [Int: PortState] = [:]
         each("IOPort") { e in
@@ -145,7 +155,7 @@ enum Hardware {
         let m = mounts()
         each("IOUSBHostDevice") { e in
             guard let l = (prop(e, "locationID") as? NSNumber)?.uint32Value, let n = bus[l >> 24],
-                  let s = (prop(e, "UsbLinkSpeed") as? NSNumber)?.doubleValue else { return }
+                  let s = linkSpeed(e) else { return }
             let name = prop(e, "USB Product Name") as? String ?? L("USB-Gerät", "USB device")
             ports[n]?.devices.append(Device(name: name, bps: s, volumes: volumes(e, m), loc: l))
         }
