@@ -144,6 +144,7 @@ struct Glass: ViewModifier {
     var ports: [PortState] = []
     var connectedAt: [Int: Date] = [:]
     var shown: [Int: String] = [:]
+    var settlingScans: [DispatchWorkItem] = []
     var pending = false
     var notify: IONotificationPortRef?
     var iters: [io_iterator_t] = []
@@ -151,14 +152,17 @@ struct Glass: ViewModifier {
     func applicationDidFinishLaunching(_ n: Notification) {
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         let menu = NSMenu(); menu.delegate = self; item.menu = menu
-        ports = Hardware.scan(); icon()
         listen()
+        let center = NSWorkspace.shared.notificationCenter
+        for name in [NSWorkspace.didMountNotification, NSWorkspace.didUnmountNotification,
+                     NSWorkspace.didRenameVolumeNotification, NSWorkspace.didWakeNotification] {
+            center.addObserver(self, selector: #selector(workspaceChanged(_:)), name: name, object: nil)
+        }
+        ports = Hardware.scan(); icon()
         // Liest nur die Mausposition mit, fängt keine Ereignisse ab.
         NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged]) { [weak self] _ in
             MainActor.assumeIsolated { self?.mouse(NSEvent.mouseLocation) }
         }
-        let t = Timer(timeInterval: 1, repeats: true) { _ in MainActor.assumeIsolated { self.refresh() } }
-        t.tolerance = 0.3; RunLoop.main.add(t, forMode: .common)
         if CommandLine.arguments.contains("--demo") { showAll() }
         if CommandLine.arguments.contains("--demo-hover") { for p in ports where p.active { overlay.show(p, settled: true, seconds: 8, interactive: true) } }
     }
@@ -178,11 +182,27 @@ struct Glass: ViewModifier {
             }
         }
     }
-    func soon() {
-        if pending { return }; pending = true
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { MainActor.assumeIsolated { self.pending = false; self.refresh() } }
+    @objc private func workspaceChanged(_ notification: Notification) {
+        soon()
     }
+    func soon() {
+        guard !pending else { return }
+        pending = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+            self.pending = false
+            self.refresh()
+            self.settlingScans.forEach { $0.cancel() }
+            // Link negotiation and volume discovery can finish after the first notification.
+            self.settlingScans = [0.5, 1.5, 3.5, 8.5].map { delay in
+                let scan = DispatchWorkItem { [weak self] in self?.refresh() }
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: scan)
+                return scan
+            }
+        }
+    }
+    private let traceRefresh = CommandLine.arguments.contains("--trace-refresh")
     func refresh() {
+        if traceRefresh { NSLog("CablePeek refresh") }
         let now = Hardware.scan()
         for p in now {
             let old = ports.first { $0.number == p.number }
@@ -253,7 +273,7 @@ struct Glass: ViewModifier {
     }
     func menuNeedsUpdate(_ m: NSMenu) {
         m.removeAllItems()
-        ports = Hardware.scan(); icon()
+        refresh()
         for p in ports {
             let i = NSMenuItem(title: "\(p.place): \(p.active ? (p.speedText ?? L("keine Daten", "no data")) : L("frei", "empty"))", action: nil, keyEquivalent: "")
             if p.active {
