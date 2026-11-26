@@ -219,6 +219,9 @@ struct Glass: ViewModifier {
         ports = now; icon()
     }
     func icon() {
+        let connected = ports.contains(where: \.active)
+        if item.isVisible != connected { item.isVisible = connected }
+        guard connected else { return }
         let slow = ports.contains { $0.active && $0.slowStorage }
         // Eigenes Zeichen: USB-C-Buchse. Langsam = kleiner Punkt, kein Alarm-Dreieck.
         let img = NSImage(size: NSSize(width: 24, height: 16), flipped: false) { _ in
