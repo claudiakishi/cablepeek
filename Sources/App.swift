@@ -2,6 +2,7 @@ import SwiftUI
 import AppKit
 import IOKit
 import ServiceManagement
+import IOKit.ps
 
 struct Card: View {
     let p: PortState; let settled: Bool; let left: Bool
@@ -142,6 +143,8 @@ struct Glass: ViewModifier {
     var item: NSStatusItem!
     let overlay = Overlay()
     var ports: [PortState] = []
+    var powerTimer: Timer?
+    var power: ChargerPower?
     var connectedAt: [Int: Date] = [:]
     var shown: [Int: String] = [:]
     var settlingScans: [DispatchWorkItem] = []
@@ -153,6 +156,12 @@ struct Glass: ViewModifier {
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         let menu = NSMenu(); menu.delegate = self; item.menu = menu
         listen()
+        if let source = IOPSNotificationCreateRunLoopSource({ context in
+            guard let context else { return }
+            MainActor.assumeIsolated { Unmanaged<Delegate>.fromOpaque(context).takeUnretainedValue().icon() }
+        }, Unmanaged.passUnretained(self).toOpaque())?.takeRetainedValue() {
+            CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+        }
         let center = NSWorkspace.shared.notificationCenter
         for name in [NSWorkspace.didMountNotification, NSWorkspace.didUnmountNotification,
                      NSWorkspace.didRenameVolumeNotification, NSWorkspace.didWakeNotification] {
@@ -219,9 +228,31 @@ struct Glass: ViewModifier {
         ports = now; icon()
     }
     func icon() {
-        let connected = ports.contains(where: \.active)
-        if item.isVisible != connected { item.isVisible = connected }
-        guard connected else { return }
+        power = Hardware.chargerPower()
+        let display = StatusDisplay.choose(ports: ports, power: power)
+        if power != nil && display != .usb {
+            if powerTimer == nil {
+                let timer = Timer(timeInterval: 5, repeats: true) { [weak self] _ in
+                    MainActor.assumeIsolated { self?.icon() }
+                }
+                timer.tolerance = 1
+                RunLoop.main.add(timer, forMode: .common)
+                powerTimer = timer
+            }
+        } else {
+            powerTimer?.invalidate()
+            powerTimer = nil
+        }
+        if item.isVisible != (display != .hidden) { item.isVisible = display != .hidden }
+        switch display {
+        case .hidden: return
+        case .charging(let watts):
+            item.button?.image = nil
+            item.button?.title = "⚡︎ \(watts) W"
+            return
+        case .usb:
+            item.button?.title = ""
+        }
         let slow = ports.contains { $0.active && $0.slowStorage }
         // Eigenes Zeichen: USB-C-Buchse. Langsam = kleiner Punkt, kein Alarm-Dreieck.
         let img = NSImage(size: NSSize(width: 24, height: 16), flipped: false) { _ in
@@ -277,6 +308,20 @@ struct Glass: ViewModifier {
     func menuNeedsUpdate(_ m: NSMenu) {
         m.removeAllItems()
         refresh()
+        if let power {
+            func row(_ label: String, _ watts: Double) {
+                m.addItem(withTitle: label + String(format: "  %.1f W", watts), action: nil, keyEquivalent: "")
+            }
+            if let input = power.input { row(L("Netzteileingang", "Charger input"), input) }
+            if let system = power.system { row(L("Mac-Verbrauch", "Mac usage"), system) }
+            if let battery = power.battery {
+                row(battery < 0 ? L("Akkuentladung", "Battery discharge") : L("Akkuladung", "Battery charging"), abs(battery))
+            }
+            if let limit = power.limit, limit > 0 {
+                row(L("Netzteillimit", "Adapter limit"), Double(limit))
+            }
+            if m.numberOfItems > 0 { m.addItem(.separator()) }
+        }
         for p in ports {
             let i = NSMenuItem(title: "\(p.place): \(p.active ? (p.speedText ?? L("keine Daten", "no data")) : L("frei", "empty"))", action: nil, keyEquivalent: "")
             if p.active {

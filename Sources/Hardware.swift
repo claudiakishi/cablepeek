@@ -64,7 +64,50 @@ struct PortState {
     }
 }
 
+struct ChargerPower {
+    let input: Double?
+    let system: Double?
+    let battery: Double?
+    let limit: Int?
+
+    init(telemetry: [String: NSNumber], limit: Int?) {
+        // BatteryPower is a signed milliwatt count, sometimes boxed as UInt64.
+        func watts(_ key: String) -> Double? {
+            telemetry[key].map { Double($0.int64Value) / 1000 }
+        }
+        input = watts("SystemPowerIn").flatMap { $0 >= 0 ? $0 : nil }
+        system = watts("SystemLoad").flatMap { $0 >= 0 ? $0 : nil }
+        battery = watts("BatteryPower")
+        self.limit = limit
+    }
+}
+
+enum StatusDisplay: Equatable {
+    case hidden, usb, charging(Int)
+
+    static func choose(ports: [PortState], power: ChargerPower?) -> Self {
+        let connected = ports.filter(\.active)
+        guard let power else { return connected.isEmpty ? .hidden : .usb }
+        if connected.contains(where: { !$0.devices.isEmpty || $0.transports.contains(where: { $0 != "CC" }) }) {
+            return .usb
+        }
+        guard let watts = power.input?.rounded(), watts > 0 else { return .hidden }
+        return .charging(Int(watts))
+    }
+}
+
 enum Hardware {
+    static func chargerPower() -> ChargerPower? {
+        var result: ChargerPower?
+        each("AppleSmartBattery") { entry in
+            guard prop(entry, "ExternalConnected") as? Bool == true else { return }
+            let telemetry = prop(entry, "PowerTelemetryData") as? [String: NSNumber] ?? [:]
+            let adapter = prop(entry, "AdapterDetails") as? [String: Any]
+            result = ChargerPower(telemetry: telemetry, limit: adapter?["Watts"] as? Int)
+        }
+        return result
+    }
+
     static func prop(_ e: io_registry_entry_t, _ k: String) -> Any? {
         IORegistryEntryCreateCFProperty(e, k as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue()
     }
